@@ -276,8 +276,25 @@ module.exports = {
     api.hooks.intercept('musicGet:download', async (ctx, next) => {
       var song = ctx.data.song
       var quality = ctx.data.quality || 'standard'
-      var urlInfo = await getSongUrl(song.id, quality)
-      var lyrics = await getLyrics(song.id)
+
+      // Fetch audio URL and lyrics independently — failure of one should not block the other
+      var urlInfo = null
+      var audioError = null
+      try {
+        urlInfo = await getSongUrl(song.id, quality)
+      } catch (err) {
+        audioError = String(err)
+        console.error('[music-get] getSongUrl failed for ' + song.name + ' (id=' + song.id + '):', err)
+      }
+
+      var lyrics = { lrc: '', translatedLrc: undefined }
+      var lyricsError = null
+      try {
+        lyrics = await getLyrics(song.id)
+      } catch (err) {
+        lyricsError = String(err)
+        console.error('[music-get] getLyrics failed for ' + song.name + ' (id=' + song.id + '):', err)
+      }
 
       ctx.data.audioUrl = urlInfo && urlInfo.url ? urlInfo.url : null
       ctx.data.format = urlInfo && urlInfo.format ? urlInfo.format : 'mp3'
@@ -285,6 +302,8 @@ module.exports = {
       ctx.data.size = urlInfo && urlInfo.size ? urlInfo.size : 0
       ctx.data.lrc = lyrics.lrc
       ctx.data.translatedLrc = lyrics.translatedLrc
+      ctx.data.audioError = audioError
+      ctx.data.lyricsError = lyricsError
       // Pass through song metadata for sidecar import
       ctx.data.title = song.name
       ctx.data.artist = song.artists.join(', ')

@@ -500,19 +500,42 @@ module.exports = function (ctx) {
       ctx.hooks.dispatch('musicGet:download', { song: song, quality: quality })
         .then(function (result) {
           var info = result.data
-          if (!info || !info.audioUrl) {
-            throw new Error('No audio URL available')
-          }
-
           var ext = info.format || 'mp3'
           var safeName = song.name.replace(/[\\/:*?"<>|]/g, '_').trim()
           var safeArtist = song.artists.join(', ').replace(/[\\/:*?"<>|]/g, '_').trim()
           var filename = safeName + ' - ' + safeArtist + '.' + ext
+          var audioOk = false
+          var lyricsOk = false
+          var errorMessages = []
+
+          // Check for API-level errors from the hook
+          if (info.audioError) {
+            console.error('[music-get] audio API error for ' + song.name + ':', info.audioError)
+            errorMessages.push('歌曲链接获取失败')
+          }
+          if (info.lyricsError) {
+            console.error('[music-get] lyrics API error for ' + song.name + ':', info.lyricsError)
+            errorMessages.push('歌词获取失败')
+          }
+
+          // If no audio URL at all, abort early with error notification
+          if (!info || !info.audioUrl) {
+            var detail = errorMessages.length > 0 ? errorMessages.join('、') : '无法获取歌曲链接'
+            console.error('[music-get] no audio URL for ' + song.name + ' — ' + detail)
+            setDlStates(function (prev) {
+              var next = {}
+              for (var k in prev) next[k] = prev[k]
+              next[key] = 'error'
+              return next
+            })
+            if (toast) toast.error('下载失败：' + song.name + '（' + detail + '）')
+            return
+          }
 
           return ctx.fs.mkdir('downloads')
             .catch(function () {})
             .then(function () {
-              // Fetch with progress
+              // Fetch audio with progress
               return ctx.fetch(info.audioUrl, undefined, function (loaded, total) {
                 if (toast && total > 0) {
                   var pct = Math.round((loaded / total) * 100)
@@ -525,6 +548,17 @@ module.exports = function (ctx) {
               return ctx.fs.writeFile('downloads/' + filename, new Uint8Array(audioData))
             })
             .then(function () {
+              audioOk = true
+              console.log('[music-get] audio saved: ' + filename)
+            })
+            .catch(function (err) {
+              audioOk = false
+              console.error('[music-get] audio download/write failed for ' + song.name + ':', err)
+              errorMessages.push('歌曲文件下载失败')
+              // Continue to try lyrics anyway
+            })
+            .then(function () {
+              // Try lyrics download independently — audio failure should not block this
               if (info.lrc) {
                 var lrcFilename = safeName + ' - ' + safeArtist + '.lrc'
                 var lrcContent = info.lrc
@@ -532,9 +566,25 @@ module.exports = function (ctx) {
                   lrcContent += '\n\n' + info.translatedLrc
                 }
                 return ctx.fs.writeFile('downloads/' + lrcFilename, lrcContent)
+                  .then(function () {
+                    lyricsOk = true
+                    console.log('[music-get] lyrics saved: ' + lrcFilename)
+                  })
+                  .catch(function (err) {
+                    lyricsOk = false
+                    console.error('[music-get] lyrics write failed for ' + song.name + ':', err)
+                    errorMessages.push('歌词文件保存失败')
+                  })
+              } else if (info.lyricsError) {
+                // Already logged above; lyrics were never available
+              } else {
+                console.log('[music-get] no lyrics available for ' + song.name)
               }
             })
             .then(function () {
+              // Only proceed with metadata + import if audio succeeded
+              if (!audioOk) return
+
               // Embed metadata into audio file before importing
               if (ctx.library.writeMetadata) {
                 var coverBase64 = info.coverBase64 || ''
@@ -543,22 +593,30 @@ module.exports = function (ctx) {
                   artist: song.artists.join(' / '),
                   album: song.album || '',
                   coverBase64: coverBase64,
+                }).catch(function (err) {
+                  console.error('[music-get] metadata embed failed for ' + song.name + ':', err)
+                  // Non-fatal — continue with import
                 })
               }
             })
             .then(function () {
+              if (!audioOk) return
+
               // Import downloaded files into app library
               if (ctx.library.importToLibrary) {
                 var filesToImport = [{ relativePath: 'downloads/' + filename, type: 'audio' }]
-                if (info.lrc) {
+                if (info.lrc && lyricsOk) {
                   filesToImport.push({ relativePath: 'downloads/' + safeName + ' - ' + safeArtist + '.lrc', type: 'lyrics' })
                 }
                 return ctx.library.importToLibrary(filesToImport).then(function () {
                   // Clean up plugin directory copies after import
                   ctx.fs.remove('downloads/' + filename).catch(function () {})
-                  if (info.lrc) {
+                  if (info.lrc && lyricsOk) {
                     ctx.fs.remove('downloads/' + safeName + ' - ' + safeArtist + '.lrc').catch(function () {})
                   }
+                }).catch(function (err) {
+                  console.error('[music-get] library import failed for ' + song.name + ':', err)
+                  errorMessages.push('导入曲库失败')
                 })
               }
             })
@@ -566,22 +624,32 @@ module.exports = function (ctx) {
               setDlStates(function (prev) {
                 var next = {}
                 for (var k in prev) next[k] = prev[k]
-                next[key] = 'done'
+                next[key] = audioOk ? 'done' : 'error'
                 return next
               })
-              if (toast) toast.success('下载完成：' + song.name)
+
+              if (audioOk && errorMessages.length === 0) {
+                // Full success
+                if (toast) toast.success('下载完成：' + song.name)
+              } else if (audioOk && errorMessages.length > 0) {
+                // Partial success — audio OK but something else failed
+                if (toast) toast.success('歌曲已下载：' + song.name + '（' + errorMessages.join('、') + '）')
+              } else {
+                // Complete failure
+                if (toast) toast.error('下载失败：' + song.name + '（' + errorMessages.join('、') + '）')
+              }
               loadDownloads()
             })
         })
         .catch(function (err) {
-          console.error('[music-get] download error:', err)
+          console.error('[music-get] unexpected download error for ' + song.name + ':', err)
           setDlStates(function (prev) {
             var next = {}
             for (var k in prev) next[k] = prev[k]
             next[key] = 'error'
             return next
           })
-          if (toast) toast.error('下载失败：' + song.name)
+          if (toast) toast.error('下载失败：' + song.name + '（' + (err.message || String(err)) + '）')
         })
     }
 
